@@ -3,3 +3,4 @@
 *.app/
 *.log
 *.xcuserstate
+history-*.jsonl

@@ -149,6 +149,8 @@ private struct ProcessMemory {
     let executable: String?
     let footprint: UInt64
     let resident: UInt64
+    let startedAt: UInt64
+    let cpuTicks: UInt64
 
     var appBundle: String? {
         guard let executable else { return nil }
@@ -201,7 +203,9 @@ private struct ProcessMemory {
                     ? String(decoding: nameBuffer.prefix { $0 != 0 }, as: UTF8.self)
                     : "Process")
             return Self(pid: pid, name: name, executable: executable,
-                        footprint: usage.ri_phys_footprint, resident: usage.ri_resident_size)
+                        footprint: usage.ri_phys_footprint, resident: usage.ri_resident_size,
+                        startedAt: usage.ri_proc_start_abstime,
+                        cpuTicks: usage.ri_user_time + usage.ri_system_time)
         }.sorted { $0.footprint > $1.footprint }
     }
 
@@ -248,13 +252,15 @@ private struct AppMemory {
     }
 }
 
-private struct CompressionSample {
+private struct AppSample {
     let time: TimeInterval
     let apps: [AppMemory]
     let byPID: [pid_t: UInt64]
     let byApp: [String: UInt64]
+    let cpuByApp: [String: Double]
+    let clockTick: UInt64
 
-    static func read() -> Self {
+    static func read(previous: Self? = nil) -> Self {
         let command = Process()
         let pipe = Pipe()
         command.executableURL = URL(fileURLWithPath: "/usr/bin/top")
@@ -280,7 +286,24 @@ private struct CompressionSample {
                 byApp[app.id] = readings.reduce(0, +)
             }
         }
-        return Self(time: ProcessInfo.processInfo.systemUptime, apps: apps, byPID: byPID, byApp: byApp)
+        let clockTick = mach_absolute_time()
+        let elapsed = previous.map { clockTick - $0.clockTick } ?? 0
+        return Self(time: ProcessInfo.processInfo.systemUptime, apps: apps, byPID: byPID, byApp: byApp,
+                    cpuByApp: cpuPercentages(apps, since: previous?.apps ?? [], elapsed: elapsed), clockTick: clockTick)
+    }
+
+    static func cpuPercentages(_ apps: [AppMemory], since previous: [AppMemory], elapsed: UInt64) -> [String: Double] {
+        guard elapsed > 0 else { return [:] }
+        let prior = Dictionary(uniqueKeysWithValues: previous.flatMap(\.processes).map { ($0.pid, $0) })
+        var totals: [String: Double] = [:]
+        for app in apps {
+            for process in app.processes {
+                guard let old = prior[process.pid], old.startedAt == process.startedAt,
+                      process.cpuTicks >= old.cpuTicks else { continue }
+                totals[app.id, default: 0] += 100 * Double(process.cpuTicks - old.cpuTicks) / Double(elapsed)
+            }
+        }
+        return totals
     }
 
     private static func parse(_ output: String) -> [pid_t: UInt64] {
@@ -302,13 +325,13 @@ private struct CompressionSample {
 private struct CompressionHistory {
     private var history: [(time: TimeInterval, values: [String: UInt64])] = []
 
-    mutating func record(_ sample: CompressionSample) {
+    mutating func record(_ sample: AppSample) {
         guard !sample.byApp.isEmpty else { return }
         history.append((sample.time, sample.byApp))
         history.removeAll { sample.time - $0.time > 30 * 60 }
     }
 
-    func trend(for app: AppMemory, sample: CompressionSample) -> (difference: Int64, seconds: Int)? {
+    func trend(for app: AppMemory, sample: AppSample) -> (difference: Int64, seconds: Int)? {
         guard let current = sample.byApp[app.id] else { return nil }
         let cutoff = sample.time - 5 * 60
         guard let previous = history.first(where: {
@@ -322,13 +345,18 @@ private struct CompressionHistory {
     }
 }
 
-private func appCompressionLabel(_ app: AppMemory, sample: CompressionSample?, history: CompressionHistory) -> String {
+private func cpuLabel(_ percent: Double) -> String {
+    String(format: "%.1f%% CPU", percent)
+}
+
+private func appLabel(_ app: AppMemory, sample: AppSample?, history: CompressionHistory) -> String {
+    let cpu = sample?.cpuByApp[app.id].map(cpuLabel) ?? "CPU unavailable"
     guard let sample, let compressed = sample.byApp[app.id] else {
-        return "\(app.label) · compressed unavailable"
+        return "\(app.label) · compressed unavailable · \(cpu)"
     }
     let observed = app.processes.filter { sample.byPID[$0.pid] != nil }.count
     let partial = observed < app.processes.count ? " (partial)" : ""
-    let base = "\(app.label) · \(memoryLabel(compressed)) compressed\(partial)"
+    let base = "\(app.label) · \(memoryLabel(compressed)) compressed\(partial) · \(cpu)"
     guard let trend = history.trend(for: app, sample: sample), trend.difference.magnitude >= 1 << 20 else {
         return base
     }
@@ -496,6 +524,54 @@ private struct MemoryTrend {
     }
 }
 
+private struct HistoryLog {
+    static let preference = "SaveMetricsHistory"
+    static let directory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/RAM Watch", isDirectory: true)
+
+    let directory: URL
+
+    func append(_ sample: AppSample, memory: MemorySnapshot?, cpuTemperature: Double?, at date: Date = .now) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let formatter = ISO8601DateFormatter()
+        let timestamp = formatter.string(from: date)
+        let cutoff = String(formatter.string(from: date.addingTimeInterval(-6 * 86_400)).prefix(10))
+        let file = directory.appendingPathComponent("history-\(timestamp.prefix(10)).jsonl")
+        for old in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            let name = old.lastPathComponent
+            guard name.range(of: #"^history-\d{4}-\d{2}-\d{2}\.jsonl$"#, options: .regularExpression) != nil else { continue }
+            if String(name.dropFirst(8).prefix(10)) < cutoff { try fm.removeItem(at: old) }
+        }
+        let highestCPU = sample.apps.sorted { (sample.cpuByApp[$0.id] ?? -1) > (sample.cpuByApp[$1.id] ?? -1) }
+        var seen = Set<String>()
+        let apps = (Array(sample.apps.prefix(16)) + Array(highestCPU.prefix(16))).compactMap { app -> [String: Any]? in
+            guard seen.insert(app.id).inserted else { return nil }
+            var row: [String: Any] = ["name": app.name, "footprint_bytes": app.footprint]
+            row["compressed_bytes"] = sample.byApp[app.id]
+            row["cpu_percent"] = sample.cpuByApp[app.id].map { ($0 * 10).rounded() / 10 }
+            return row
+        }
+        var row: [String: Any] = ["time": timestamp, "apps": apps]
+        row["available_bytes"] = memory?.available
+        row["compressed_bytes"] = memory?.compressed
+        row["swap_bytes"] = memory?.swapUsed
+        row["memory_pressure"] = memory?.pressure
+        row["cpu_temperature_c"] = cpuTemperature
+        var line = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+        line.append(0x0a)
+        if !fm.fileExists(atPath: file.path) {
+            try line.write(to: file, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        } else {
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: line)
+        }
+    }
+}
+
 private final class RAMWatch: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
@@ -506,10 +582,11 @@ private final class RAMWatch: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var thermalDetails: [String] = []
     private var cpuTemperature: Double?
     private var lastThermalSample: TimeInterval = -.infinity
-    private var lastCompressionAttempt: TimeInterval = -.infinity
-    private var compressionInProgress = false
-    private var compressionSample: CompressionSample?
+    private var lastAppSampleAttempt: TimeInterval = -.infinity
+    private var appSampleInProgress = false
+    private var appSample: AppSample?
     private var compressionHistory = CompressionHistory()
+    private var historyWriteFailed = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
@@ -524,7 +601,6 @@ private final class RAMWatch: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshTitle() {
-        refreshCompressionIfDue()
         let snapshot = MemorySnapshot.read()
         if let snapshot { memoryTrend.record(snapshot) }
         let available = snapshot.map { memoryLabel($0.available) } ?? "—"
@@ -536,24 +612,39 @@ private final class RAMWatch: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cpuTemperature = temperatures.cpuTemperature
             lastThermalSample = now
         }
+        refreshAppsIfDue()
         let temperature = cpuTemperature.map { String(format: "  %.0f °C", $0) } ?? ""
         status.button?.title = "RAM \(available)\(temperature)"
         status.button?.toolTip = (["Estimated available RAM: \(available)"] + thermalSummary).joined(separator: "\n")
         status.button?.setAccessibilityLabel("RAM Watch. Estimated available memory: \(available)")
     }
 
-    private func refreshCompressionIfDue() {
+    private func refreshAppsIfDue() {
         let now = ProcessInfo.processInfo.systemUptime
-        guard !compressionInProgress, now - lastCompressionAttempt >= 60 else { return }
-        lastCompressionAttempt = now
-        compressionInProgress = true
+        let previous = appSample
+        let cadence: TimeInterval = previous?.cpuByApp.isEmpty == true ? 12 : 60
+        guard !appSampleInProgress, now - lastAppSampleAttempt >= cadence else { return }
+        lastAppSampleAttempt = now
+        appSampleInProgress = true
+        let save = UserDefaults.standard.bool(forKey: HistoryLog.preference)
+        let temperature = cpuTemperature
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let sample = CompressionSample.read()
+            let sample = AppSample.read(previous: previous)
+            var writeFailed = false
+            if save {
+                do {
+                    try HistoryLog(directory: HistoryLog.directory).append(sample, memory: MemorySnapshot.read(),
+                                                                          cpuTemperature: temperature)
+                } catch {
+                    writeFailed = true
+                }
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.compressionSample = sample
+                self.appSample = sample
                 self.compressionHistory.record(sample)
-                self.compressionInProgress = false
+                self.appSampleInProgress = false
+                self.historyWriteFailed = writeFailed
             }
         }
     }
@@ -571,32 +662,37 @@ private final class RAMWatch: NSObject, NSApplicationDelegate, NSMenuDelegate {
         thermalSummary.forEach { menu.addItem(withTitle: $0, action: nil, keyEquivalent: "") }
         addDetails("Individual temperature sensors", rows: thermalDetails)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Memory footprint and compression by app", action: nil, keyEquivalent: "")
-        let sample = compressionSample
+        menu.addItem(withTitle: "Memory and CPU by app", action: nil, keyEquivalent: "")
+        let sample = appSample
         let apps = sample?.apps ?? AppMemory.group(ProcessMemory.readAll())
         let processes = apps.flatMap(\.processes).sorted { $0.footprint > $1.footprint }
         if let sample, !sample.byPID.isEmpty {
             let age = Int(ProcessInfo.processInfo.systemUptime - sample.time)
             menu.addItem(withTitle: "Sampled \(age)s ago · compressed counts are separate from disk swap", action: nil, keyEquivalent: "")
-        } else if compressionInProgress {
-            menu.addItem(withTitle: "Collecting compressed memory…", action: nil, keyEquivalent: "")
+        } else if appSampleInProgress {
+            menu.addItem(withTitle: "Collecting app memory and CPU…", action: nil, keyEquivalent: "")
         }
         if apps.isEmpty {
             menu.addItem(withTitle: "Process details unavailable", action: nil, keyEquivalent: "")
         }
         for app in apps.prefix(6) {
-            let item = menu.addItem(withTitle: appCompressionLabel(app, sample: sample, history: compressionHistory),
+            let item = menu.addItem(withTitle: appLabel(app, sample: sample, history: compressionHistory),
                                     action: nil, keyEquivalent: "")
             item.submenu = processMenu(app, sample: sample)
         }
         if let sample {
+            let busiest = apps.filter { (sample.cpuByApp[$0.id] ?? 0) >= 0.1 }
+                .sorted { (sample.cpuByApp[$0.id] ?? 0) > (sample.cpuByApp[$1.id] ?? 0) }
+            addDetails("Highest CPU use · 100% is one core", rows: busiest.prefix(8).map {
+                appLabel($0, sample: sample, history: compressionHistory)
+            })
             let growing = apps.compactMap { app -> (AppMemory, Int64)? in
                 guard let trend = compressionHistory.trend(for: app, sample: sample),
                       trend.difference >= 1 << 20 else { return nil }
                 return (app, trend.difference)
             }.sorted { $0.1 > $1.1 }
             addDetails("Biggest recent increases in compression", rows: growing.prefix(8).map {
-                appCompressionLabel($0.0, sample: sample, history: compressionHistory)
+                appLabel($0.0, sample: sample, history: compressionHistory)
             })
         }
         if apps.count > 6 {
@@ -606,7 +702,7 @@ private final class RAMWatch: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let title = "Apps \(start + 1)–\(end) by footprint"
                 let page = NSMenu(title: title)
                 for app in apps[start..<end] {
-                    let item = page.addItem(withTitle: appCompressionLabel(app, sample: sample, history: compressionHistory),
+                    let item = page.addItem(withTitle: appLabel(app, sample: sample, history: compressionHistory),
                                             action: nil, keyEquivalent: "")
                     item.submenu = processMenu(app, sample: sample)
                 }
@@ -616,11 +712,21 @@ private final class RAMWatch: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         addDetails("Top individual processes", rows: processes.prefix(20).map(\.detail))
         menu.addItem(.separator())
+        let saving = UserDefaults.standard.bool(forKey: HistoryLog.preference)
+        let logging = menu.addItem(withTitle: "Save local metrics history", action: #selector(toggleHistory), keyEquivalent: "")
+        logging.target = self
+        logging.state = saving ? .on : .off
+        if historyWriteFailed && saving {
+            menu.addItem(withTitle: "Unable to save metrics history", action: nil, keyEquivalent: "")
+        }
+        if FileManager.default.fileExists(atPath: HistoryLog.directory.path) {
+            menu.addItem(withTitle: "Open Metrics Log Folder", action: #selector(openHistory), keyEquivalent: "").target = self
+        }
         menu.addItem(withTitle: "Open Activity Monitor", action: #selector(openActivityMonitor), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Quit RAM Watch", action: #selector(quit), keyEquivalent: "q").target = self
     }
 
-    private func processMenu(_ app: AppMemory, sample: CompressionSample?) -> NSMenu {
+    private func processMenu(_ app: AppMemory, sample: AppSample?) -> NSMenu {
         let submenu = NSMenu(title: app.name)
         if sample?.byApp[app.id] != nil, let peak = compressionHistory.peak(for: app) {
             submenu.addItem(withTitle: "Peak compression · up to 30 min   \(memoryLabel(peak))",
@@ -641,6 +747,20 @@ private final class RAMWatch: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
     }
 
+    @objc private func toggleHistory() {
+        let defaults = UserDefaults.standard
+        let enabled = !defaults.bool(forKey: HistoryLog.preference)
+        defaults.set(enabled, forKey: HistoryLog.preference)
+        if enabled {
+            lastAppSampleAttempt = -.infinity
+            refreshAppsIfDue()
+        }
+    }
+
+    @objc private func openHistory() {
+        NSWorkspace.shared.open(HistoryLog.directory)
+    }
+
     @objc private func openActivityMonitor() {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor") else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
@@ -657,13 +777,19 @@ if CommandLine.arguments.contains("--snapshot") {
     let thermal = ThermalMonitor().read()
     (thermal.summary + thermal.details).forEach { print($0) }
     AppMemory.group(ProcessMemory.readAll()).prefix(12).forEach { print($0.label) }
-} else if CommandLine.arguments.contains("--compression-snapshot") {
-    let sample = CompressionSample.read()
-    guard !sample.byApp.isEmpty else { exit(1) }
+} else if CommandLine.arguments.contains("--compression-snapshot") || CommandLine.arguments.contains("--cpu-snapshot") {
+    let cpuSnapshot = CommandLine.arguments.contains("--cpu-snapshot")
+    let first = AppSample.read()
+    if cpuSnapshot { Thread.sleep(forTimeInterval: 1) }
+    let sample = cpuSnapshot ? AppSample.read(previous: first) : first
+    guard cpuSnapshot ? !sample.cpuByApp.isEmpty : !sample.byApp.isEmpty else { exit(1) }
+    let apps = cpuSnapshot
+        ? sample.apps.sorted { (sample.cpuByApp[$0.id] ?? -1) > (sample.cpuByApp[$1.id] ?? -1) }
+        : sample.apps
     var history = CompressionHistory()
     history.record(sample)
-    for app in sample.apps.prefix(20) {
-        print(appCompressionLabel(app, sample: sample, history: history))
+    for app in apps.prefix(20) {
+        print(appLabel(app, sample: sample, history: history))
     }
 } else if CommandLine.arguments.contains("--apps") {
     for app in AppMemory.group(ProcessMemory.readAll()) {
